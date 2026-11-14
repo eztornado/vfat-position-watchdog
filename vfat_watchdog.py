@@ -18,6 +18,12 @@ Uso:
     ./vfat_watchdog.py --once              # una sola comprobación y termina (cron)
     ./vfat_watchdog.py --once --dry-run    # como arriba, pero sin enviar a Telegram
     ./vfat_watchdog.py --interval 30       # pisa CHECK_INTERVAL_SECONDS (pruebas)
+    ./vfat_watchdog.py --rebalance-once    # rebalancea ya la primera posición fuera de rango
+
+Auto-rebalanceo (opcional): con REBALANCE_ENABLED=true y un modelo de visión (VISION_API_URL/
+VISION_MODEL, p. ej. Ollama), al detectar una posición fuera de rango el demonio toma el control
+del escritorio (GNOME Wayland + Helium Browser + wallet Zerion) y la rebalancea solo. Ver
+vfat_rebalance.py y .env.example.
 """
 
 from __future__ import annotations
@@ -37,6 +43,12 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 log = logging.getLogger("vfat-watchdog")
+
+try:
+    import vfat_rebalance as reb
+except Exception as _rebalance_import_err:  # deps del sistema ausentes (dbus/gi)
+    reb = None
+    _REBALANCE_IMPORT_ERROR = _rebalance_import_err
 
 DEFAULT_MCP_URL = "https://mcp.vfat.io/mcp"
 DEFAULT_INTERVAL = 180          # 3 minutos
@@ -202,6 +214,21 @@ class Config:
     log_file: Optional[str] = None
     mcp_url: str = DEFAULT_MCP_URL
 
+    # --- auto-rebalanceo por escritorio (opcional) ---
+    rebalance_enabled: bool = False
+    vision_url: str = ""
+    vision_api_key: Optional[str] = None
+    vision_model: str = "gemma4"
+    rebalance_cooldown_min: float = 30.0
+    rebalance_max_value_usd: float = 0.0          # 0 = sin límite de valor
+    rebalance_max_steps: int = 15
+    rebalance_shot_dir: str = "./rebalance-screens"
+    rebalance_verify_attempts: int = 5
+    rebalance_verify_seconds: float = 20.0
+    rebalance_max_slippage_pct: float = 1.0
+    rebalance_max_slippage_usd: float = 0.0
+    cdp_port: int = 9222
+
     @classmethod
     def from_env(cls, env: Dict[str, str]) -> "Config":
         cfg = cls()
@@ -227,6 +254,20 @@ class Config:
         cfg.notify_start = _env_bool(env, "NOTIFY_ON_START", True)
         cfg.notify_errors = _env_bool(env, "NOTIFY_ON_ERROR", True)
         cfg.heartbeat_hours = _env_float(env, "HEARTBEAT_HOURS", 0.0)
+
+        cfg.rebalance_enabled = _env_bool(env, "REBALANCE_ENABLED", False)
+        cfg.vision_url = (env.get("VISION_API_URL") or "").strip()
+        cfg.vision_api_key = (env.get("VISION_API_KEY") or "").strip() or None
+        cfg.vision_model = (env.get("VISION_MODEL") or "").strip() or "gemma4"
+        cfg.rebalance_cooldown_min = _env_float(env, "REBALANCE_COOLDOWN_MINUTES", 30.0)
+        cfg.rebalance_max_value_usd = _env_float(env, "REBALANCE_MAX_VALUE_USD", 0.0)
+        cfg.rebalance_max_steps = _env_int(env, "REBALANCE_MAX_STEPS", 15)
+        cfg.rebalance_shot_dir = (env.get("REBALANCE_SCREENSHOT_DIR") or "").strip() or "./rebalance-screens"
+        cfg.rebalance_verify_attempts = _env_int(env, "REBALANCE_VERIFY_ATTEMPTS", 5)
+        cfg.rebalance_verify_seconds = _env_float(env, "REBALANCE_VERIFY_SECONDS", 20.0)
+        cfg.rebalance_max_slippage_pct = _env_float(env, "REBALANCE_MAX_SLIPPAGE_PCT", 1.0)
+        cfg.rebalance_max_slippage_usd = _env_float(env, "REBALANCE_MAX_SLIPPAGE_USD", 0.0)
+        cfg.cdp_port = _env_int(env, "CDP_PORT", 9222)
         return cfg
 
     def validate(self, require_telegram: bool = True) -> List[str]:
@@ -247,6 +288,25 @@ class Config:
             errors.append("CHECK_INTERVAL_SECONDS debe ser >= 5")
         if self.heartbeat_hours < 0:
             errors.append("HEARTBEAT_HOURS debe ser >= 0")
+        if self.rebalance_enabled:
+            if not self.vision_url:
+                errors.append("REBALANCE_ENABLED=true requiere VISION_API_URL (endpoint compatible con OpenAI, p. ej. Ollama)")
+            if reb is None:
+                errors.append(
+                    "REBALANCE_ENABLED=true pero vfat_rebalance no se pudo importar "
+                    f"(dependencias del sistema): {_REBALANCE_IMPORT_ERROR}")
+            if self.rebalance_cooldown_min < 0:
+                errors.append("REBALANCE_COOLDOWN_MINUTES debe ser >= 0")
+            if self.rebalance_max_steps < 3:
+                errors.append("REBALANCE_MAX_STEPS debe ser >= 3")
+            if self.rebalance_verify_attempts < 1:
+                errors.append("REBALANCE_VERIFY_ATTEMPTS debe ser >= 1")
+            if self.rebalance_verify_seconds < 2:
+                errors.append("REBALANCE_VERIFY_SECONDS debe ser >= 2")
+            if self.rebalance_max_slippage_pct < 0:
+                errors.append("REBALANCE_MAX_SLIPPAGE_PCT debe ser >= 0 (vacío/0 = sin límite % no recomendado)")
+            if self.rebalance_max_slippage_usd < 0:
+                errors.append("REBALANCE_MAX_SLIPPAGE_USD debe ser >= 0")
         return errors
 
 
@@ -673,6 +733,61 @@ class State:
     range_status: Dict[str, str] = field(default_factory=dict)  # key -> "in" | "out"
     last_run_failed: bool = False
     last_heartbeat: float = field(default_factory=time.time)
+    rebalance_at: Dict[str, float] = field(default_factory=dict)  # key -> epoch del último intento
+
+
+# --------------------------------------------------------------------------
+# Auto-rebalanceo por escritorio (opcional, usa vfat_rebalance)
+# --------------------------------------------------------------------------
+
+def _pick_rebalance_candidate(out_range: List[Position], state: State, cfg: Config) -> Optional[Position]:
+    """Primera posición fuera de rango elegible: cooldown vencido y bajo el límite de valor."""
+    now = time.time()
+    cooldown = max(0.0, cfg.rebalance_cooldown_min) * 60.0
+    for pos in out_range:
+        last = state.rebalance_at.get(pos.key, 0.0)
+        if last and (now - last) < cooldown:
+            log.debug("Rebalanceo de %s #%s en cooldown (%.0f min restantes)",
+                      pos.label, pos.pos_id, (cooldown - (now - last)) / 60.0)
+            continue
+        if cfg.rebalance_max_value_usd > 0 and pos.value_usd > cfg.rebalance_max_value_usd:
+            log.info("Rebalanceo omitido para %s #%s (valor %.2f > límite REBALANCE_MAX_VALUE_USD=%.2f)",
+                     pos.label, pos.pos_id, pos.value_usd, cfg.rebalance_max_value_usd)
+            continue
+        return pos
+    return None
+
+
+def _run_rebalance(flow: Any, pos: Position, state: State, cfg: Config,
+                   tg: Optional[Telegram], dry_run: bool) -> None:
+    """Ejecuta el flujo de escritorio y notifica el resultado; siempre deja cooldown."""
+    chain = _chain_name(pos.chain_id)
+    log.info("🤖 Auto-rebalanceo: %s · %s · ID %s (valor %s) — tomando el control del escritorio…",
+             pos.label, chain, pos.pos_id, _fmt_usd(pos.value_usd))
+    result = None
+    try:
+        result = flow.run(pair=pos.label, chain_name=chain, position_key=pos.key,
+                          value_usd=pos.value_usd)
+    except Exception as err:
+        log.exception("El flujo de rebalanceo lanzó una excepción: %s", err)
+    state.rebalance_at[pos.key] = time.time()
+
+    ok = bool(result and result.success)
+    if ok:
+        header = f"🤖✅ <b>vfat · rebalanceo automático completado</b>"
+        reason = _esc(result.reason)
+    else:
+        header = f"🤖⚠️ <b>vfat · rebalanceo automático FALLIDO</b>"
+        reason = _esc(result.reason if result else "excepción inesperada (ver logs)")
+    detail = (f"{header}\n\n"
+              f"<b>{_esc(pos.label)}</b> · {_esc(pos.protocol)} · {chain} · ID {_esc(pos.pos_id)}\n"
+              f"  Wallet: <code>{pos.wallet}</code> · Valor: {_fmt_usd(pos.value_usd)}\n"
+              f"  Resultado: {reason}\n"
+              f"  Auditoría: {cfg.rebalance_shot_dir}")
+    try:
+        _send(tg, detail, dry_run)
+    except Exception as err:
+        log.warning("No se pudo notificar el resultado del rebalanceo: %s", err)
 
 
 # --------------------------------------------------------------------------
@@ -680,7 +795,7 @@ class State:
 # --------------------------------------------------------------------------
 
 def run_once(cfg: Config, mcp: McpClient, tg: Optional[Telegram], state: State,
-             dry_run: bool) -> None:
+             dry_run: bool, rebalancer: Any = None) -> None:
     started = time.monotonic()
     positions: List[Position] = []
     uncheckable: List[str] = []
@@ -724,7 +839,13 @@ def run_once(cfg: Config, mcp: McpClient, tg: Optional[Telegram], state: State,
         log.info("%d posición(es) siguen fuera de rango (sin aviso nuevo: ALERT_ONLY_CHANGES=true)",
                  len(out_range))
 
-    # 2) Aviso de retorno a rango
+    # 2) Auto-rebalanceo por escritorio: una posición por ciclo
+    if rebalancer is not None and out_range:
+        candidate = _pick_rebalance_candidate(out_range, state, cfg)
+        if candidate is not None:
+            _run_rebalance(rebalancer, candidate, state, cfg, tg, dry_run)
+
+    # 3) Aviso de retorno a rango
     if cfg.alert_on_recovery:
         recovered = [p for p in in_range if previous_status.get(p.key) == "out"]
         if recovered:
@@ -733,7 +854,7 @@ def run_once(cfg: Config, mcp: McpClient, tg: Optional[Telegram], state: State,
 
     state.range_status = now_status
 
-    # 3) Latido periódico opcional
+    # 4) Latido periódico opcional
     if cfg.heartbeat_hours > 0 and (time.time() - state.last_heartbeat) >= cfg.heartbeat_hours * 3600:
         _send(tg, (
             f"💓 <b>vfat-watchdog activo</b>\n"
@@ -765,6 +886,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="no envía nada a Telegram (solo logs)")
     parser.add_argument("--interval", type=int, help="segundos entre comprobaciones (pisa CHECK_INTERVAL_SECONDS)")
     parser.add_argument("--verbose", action="store_true", help="logs de depuración")
+    parser.add_argument("--rebalance-once", action="store_true",
+                        help="ejecuta UNA comprobación y rebalancea por escritorio la primera posición "
+                             "fuera de rango elegible, sin esperar al ciclo (para pruebas)")
+    parser.add_argument("--pair", metavar="TOK0/TOK1",
+                        help="con --rebalance-once: rebalancea directamente el par indicado "
+                             "(p. ej. USDC/BLUECHIP) sin comprobación MCP ni wallet en el .env")
     args = parser.parse_args(argv)
 
     load_env(args.env)
@@ -776,9 +903,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.interval is not None:
         cfg.interval = args.interval
 
+    pair_target = args.pair.strip() if (args.rebalance_once and args.pair) else None
+    if args.rebalance_once and not args.pair:
+        # modo candidato automático: exige rebalanceo activo igual que el demonio
+        cfg.rebalance_enabled = True
+
     setup_logging(cfg.log_file, args.verbose)
 
-    errors = cfg.validate(require_telegram=not args.dry_run)
+    errors = cfg.validate(require_telegram=not (args.dry_run or pair_target))
+    if pair_target:
+        # en modo par directo no se requiere wallet ni Telegram, solo visión
+        errors = [e for e in errors if "WALLET" not in e and "TELEGRAM" not in e and "REBALANCE_ENABLED=true" not in e]
+        if not cfg.vision_url:
+            errors.append("--rebalance-once --pair requiere VISION_API_URL en el .env")
     if errors:
         for error in errors:
             log.error("Configuración: %s", error)
@@ -788,6 +925,43 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     log.info("vfat-position-watchdog iniciado · wallets=%d (%s) · intervalo=%ds · MCP=%s%s",
              len(cfg.wallets), ", ".join(cfg.wallets), cfg.interval, cfg.mcp_url,
              " · dry-run" if args.dry_run else "")
+
+    rebalancer: Any = None
+    if pair_target or cfg.rebalance_enabled:
+        if args.dry_run:
+            log.info("Auto-rebalanceo desactivado en dry-run (nunca se toca el escritorio)")
+        elif reb is None:
+            log.warning("Auto-rebalanceo desactivado: vfat_rebalance no importable (%s)", _REBALANCE_IMPORT_ERROR)
+        else:
+            try:
+                os.makedirs(cfg.rebalance_shot_dir, exist_ok=True)
+                rebalancer = reb.RebalanceFlow(
+                    reb.DesktopControl(),
+                    reb.VisionClient(cfg.vision_url, cfg.vision_model, cfg.vision_api_key),
+                    audit_dir=cfg.rebalance_shot_dir,
+                    max_steps=cfg.rebalance_max_steps,
+                    log_file=os.path.join(cfg.rebalance_shot_dir, "flow.log"),
+                    cdp_port=cfg.cdp_port,
+                    verify_attempts=cfg.rebalance_verify_attempts,
+                    verify_seconds=cfg.rebalance_verify_seconds,
+                    max_slippage_pct=cfg.rebalance_max_slippage_pct,
+                    max_slippage_usd=cfg.rebalance_max_slippage_usd,
+                )
+                log.info("Auto-rebalanceo ACTIVO · visión=%s (%s) · cooldown=%d min · pasos máx=%d · auditoría=%s",
+                         cfg.vision_url, cfg.vision_model, int(cfg.rebalance_cooldown_min),
+                         cfg.rebalance_max_steps, cfg.rebalance_shot_dir)
+            except Exception as err:
+                log.warning("No se pudo inicializar el rebalanceo por escritorio: %s", err)
+
+    if pair_target:
+        if rebalancer is None:
+            log.error("--rebalance-once --pair necesita un rebalancer operativo (VISION_API_URL/dependencias)")
+            return 2
+        log.info("Modo par directo: rebalanceando %s sin comprobación previa de MCP…", pair_target)
+        result = rebalancer.run(pair=pair_target, chain_name="",
+                                position_key=f"manual:{pair_target}", value_usd=0.0)
+        log.info("Resultado:\n%s", result.summary())
+        return 0 if result.success else 1
 
     telegram: Optional[Telegram] = None
     if not args.dry_run and cfg.telegram_token and cfg.telegram_chat_id:
@@ -820,7 +994,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     last_run_ok = True
     while not stop["flag"]:
         try:
-            run_once(cfg, mcp, telegram, state, dry_run=args.dry_run)
+            run_once(cfg, mcp, telegram, state, dry_run=args.dry_run, rebalancer=rebalancer)
             if state.last_run_failed and cfg.notify_errors and telegram and not args.dry_run:
                 try:
                     _send(telegram, "✅ <b>vfat-watchdog: la comprobación vuelve a funcionar</b>", dry_run=False)
@@ -844,7 +1018,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             state.last_run_failed = True
             # el demonio sigue vivo; el reintento ocurre en el próximo ciclo
 
-        if args.once:
+        if args.once or args.rebalance_once:
             break
         _sleep_interruptible(cfg.interval, stop)
 
