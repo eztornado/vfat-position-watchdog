@@ -1015,6 +1015,28 @@ class RebalanceFlow:
 
     def _rebalance_via_cdp(self, cdp: "CdpClient", pair: str, attempt: str,
                            steps: List[FlowStep], value_usd: float = 0.0) -> Tuple[bool, str, bool]:
+        """Wrapper: garantiza el REFRESCO FINAL de la página en cualquier salida
+        (éxito, FATAL de slippage, fallo o excepción) para que el siguiente
+        intento empiece siempre de cero: sin modales abiertos ni estado stale."""
+        try:
+            return self._rebalance_via_cdp_inner(cdp, pair, attempt, steps, value_usd)
+        finally:
+            try:
+                targets = cdp.targets()
+                t = next((t for t in targets
+                          if t.get("type") == "page" and "vfat.io" in (t.get("url") or "")), None)
+                if t:
+                    cdp.attach(t["webSocketDebuggerUrl"])
+                    cdp.call("Page.reload", {})
+                    self._log_step(f"[{attempt}] página recargada al final (limpieza: modales "
+                                   "cerrados, el siguiente intento empieza de 0)")
+                    time.sleep(5.0)
+            except Exception as err:
+                log.debug("reload final falló: %s", err)
+
+    def _rebalance_via_cdp_inner(self, cdp: "CdpClient", pair: str, attempt: str,
+                                 steps: List[FlowStep],
+                                 value_usd: float = 0.0) -> Tuple[bool, str, bool]:
         """Devuelve (éxito, motivo, se_ha_pulsado_algo).
 
         Pasos: pestaña vfat → botón "Rebalance <par>" (por aria-label) → dialogo
@@ -1052,6 +1074,15 @@ class RebalanceFlow:
                 return False, "no hay pestaña de vfat.io en el navegador", clicked
         cdp.attach(target["webSocketDebuggerUrl"])
         record("wait", None, None, "focus", f"adjunta a la pestaña: {target.get('title', '')[:60]}")
+
+        # REFRESCO INICIAL: cada intento empieza de cero (limpia modales/stale de
+        # intentos anteriores interrumpidos)
+        try:
+            cdp.call("Page.reload", {})
+            self._log_step(f"[{attempt}] página recargada al inicio del intento")
+            time.sleep(8.0)
+        except Exception as err:
+            log.debug("reload inicial falló: %s", err)
 
         # 2) botón de rebalanceo por aria-label
         selector = json.dumps(f'[aria-label^="Rebalance"][aria-label*="{pair}"]')
